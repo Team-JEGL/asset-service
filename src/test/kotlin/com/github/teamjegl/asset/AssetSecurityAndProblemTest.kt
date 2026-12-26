@@ -150,6 +150,10 @@ class AssetSecurityAndProblemTest {
         assertEquals("urn:team-jegl:problem:auth-forbidden", unknownTree.get("type").asString())
         assertEquals(emptyList<String>(), ProblemContract.violations(unknownAuthed.body()))
 
+        val candidate = MockIssuer.serviceToken("svc-community", "asset.opening:settle asset.opening:compensate")
+        assertEquals(403, send("POST", "/api/v1/opening-reservations", candidate).statusCode())
+        assertEquals(403, send("POST", "/api/v1/opening-reservations/${newId()}/compensate", candidate).statusCode())
+
         val deferredWallet = send("POST", "/api/v1/internal/wallets/issuances", token)
         assertEquals(403, deferredWallet.statusCode())
     }
@@ -185,7 +189,7 @@ class AssetSecurityAndProblemTest {
         assertEquals("asset.transaction.events", record.topic())
         assertEquals("user-1", record.key())
         assertEquals(
-            "application/cloudevents+json",
+            "application/cloudevents+json; charset=UTF-8",
             String(record.headers().lastHeader("content-type").value(), Charsets.UTF_8),
         )
         val publishedAt =

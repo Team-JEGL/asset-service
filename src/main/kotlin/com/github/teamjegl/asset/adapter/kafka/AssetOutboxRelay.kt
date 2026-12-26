@@ -37,7 +37,7 @@ class AssetOutboxRelay(
                 }.optional()
                 .orElse(null) ?: return
         val (id, record) = pending
-        record.headers().add("content-type", "application/cloudevents+json".toByteArray(Charsets.UTF_8))
+        record.headers().add("content-type", "application/cloudevents+json; charset=UTF-8".toByteArray(Charsets.UTF_8))
         kafka.send(record).get(10, TimeUnit.SECONDS)
         db.sql("UPDATE outbox_event SET published_at = clock_timestamp() WHERE id = ?").param(id).update()
     }

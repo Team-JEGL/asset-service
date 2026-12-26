@@ -1,0 +1,319 @@
+package com.github.teamjegl.asset
+
+import com.github.teamjegl.asset.adapter.OpeningAccess
+import com.github.teamjegl.asset.adapter.OpeningController
+import com.github.teamjegl.asset.adapter.Problems
+import com.github.teamjegl.asset.adapter.kafka.AssetOutboxRelay
+import com.github.teamjegl.asset.application.OpeningAction
+import com.github.teamjegl.asset.application.OpeningCaller
+import com.github.teamjegl.asset.application.OpeningCommand
+import com.github.teamjegl.asset.application.OpeningReply
+import com.github.teamjegl.asset.application.OpeningService
+import com.github.teamjegl.asset.domain.AssetFailure
+import com.github.teamjegl.asset.domain.newId
+import org.apache.kafka.clients.producer.ProducerRecord
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.kafka.core.KafkaTemplate
+import org.springframework.kafka.support.SendResult
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import org.springframework.transaction.support.TransactionTemplate
+import tools.jackson.databind.ObjectMapper
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+@SpringBootTest
+class OpeningTest {
+    @Autowired private lateinit var service: OpeningService
+
+    @Autowired private lateinit var db: JdbcTemplate
+
+    @Autowired private lateinit var tx: TransactionTemplate
+
+    @Autowired private lateinit var mapper: ObjectMapper
+    private val caller = OpeningCaller("test-community", newId())
+    private val holder = newId()
+    private val item = newId()
+    private val opening = newId()
+    private val reserve = OpeningCommand(caller, OpeningAction.RESERVE, opening, holder, item)
+    private val fence = OpeningCommand(caller, OpeningAction.FENCE, opening)
+
+    @BeforeEach
+    fun seed() {
+        val definition = newId()
+        db.update(
+            """
+            INSERT INTO item_definition(id,code,kind,instance_type,default_binding,effect_type,target_domain,
+                usable,created_at,updated_at)
+            VALUES (?,?,'ENTITLEMENT','INSTANCE','USER_BOUND','CONSUMABLE','community.space-opening',true,now(),now())
+            """.trimIndent(),
+            definition,
+            "test-$definition",
+        )
+        db.update(
+            """
+            INSERT INTO inventory_item(id,owner_type,owner_id,definition_id,status,binding,acquired_at,updated_at)
+            VALUES (?,'USER',?,?,'AVAILABLE','USER_BOUND',now(),now())
+            """.trimIndent(),
+            item,
+            holder,
+            definition,
+        )
+    }
+
+    @AfterEach
+    fun drainFixture() {
+        db.update(
+            """
+            UPDATE outbox_event SET published_at=now() WHERE partition_key IN
+            (SELECT reservation_id::text FROM asset_opening WHERE item_id=?)
+            """.trimIndent(),
+            item,
+        )
+    }
+
+    @Test
+    fun `HTTP replay lost response and pending compensation`() {
+        val controller = OpeningController(service, listOf(OpeningAccess { _, _ -> caller }), mapper)
+        val mvc = MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(Problems(mapper)).build()
+
+        fun send(
+            path: String,
+            key: UUID,
+            status: Int,
+            body: String = "",
+        ): String {
+            val response =
+                mvc
+                    .perform(
+                        post("/api/v1/$path")
+                            .header("Idempotency-Key", key.toString())
+                            .contentType("application/json")
+                            .content(body),
+                    ).andReturn()
+                    .response
+            assertEquals(status, response.status, response.contentAsString)
+            return response.contentAsString
+        }
+        val path = "opening-reservations"
+        val body = """{"openingId":"$opening","holderRef":{"type":"USER","id":"$holder"},
+            "entitlementItemRef":{"namespace":"asset","type":"item-instance","id":"$item"}}"""
+        send(path, newId(), 400, body)
+        send(path, opening, 400, body.replaceFirst("{", "{\"purpose\":null,"))
+        val first = send(path, opening, 201, body)
+        val id = UUID.fromString(mapper.readTree(first).path("reservationId").asString())
+        send(path, opening, 422, body.replace(holder.toString(), newId().toString()))
+        val confirmed = send("$path/$id/confirm", id, 200)
+        assertEquals(confirmed, send("$path/$id/confirm", id, 200))
+        assertEquals(first, send(path, opening, 201, body))
+        send("$path/$id/release", id, 409)
+        repeat(2) {
+            val pending = send("$path/$id/compensate", id, 202, """{"reason":"private"}""")
+            assertEquals("APPROVAL_PENDING", mapper.readTree(pending).path("result").asString())
+        }
+        send("$path/$id/compensate", id, 422, """{"reason":"different"}""")
+        assertEquals(1, count("opening_pending_approval WHERE reservation_id=?", id))
+        assertEquals(0, count("idempotency_record WHERE operation='OPENING_COMPENSATE' AND idempotency_key=?", id))
+        assertEffects(id, listOf("RESERVED", "CONFIRMED"))
+    }
+
+    @Test
+    fun `absence is not final and both releases preserve the user lock`() {
+        val release = OpeningCommand(caller, OpeningAction.RELEASE_BY_OPENING, opening)
+        assertTrue(service.execute(release).body!!.contains("RESERVATION_ABSENT"))
+        val first = service.execute(reserve)
+        val id = reservation(first)
+        db.update("UPDATE inventory_item SET user_locked=true,version=version+1 WHERE id=?", item)
+        val confirm = OpeningCommand(caller, OpeningAction.CONFIRM, id)
+        assertEquals("ASSET_CONFIRM_REJECTED", service.execute(confirm).error)
+        val released = service.execute(release)
+        assertEquals(released, service.execute(OpeningCommand(caller, OpeningAction.RELEASE, id)))
+        assertEquals(released, service.execute(release))
+        assertEquals(first, service.execute(reserve))
+        assertEquals(
+            1,
+            count("inventory_item WHERE id=? AND user_locked AND NOT system_locked AND status='AVAILABLE'", item),
+        )
+        assertEffects(id, listOf("RESERVED", "RELEASED"))
+    }
+
+    @Test
+    fun `reserve wins while fence waits`() = race(true)
+
+    @Test
+    fun `fence wins while reserve waits`() = race(false)
+
+    private fun race(reserveFirst: Boolean) {
+        val winner = if (reserveFirst) reserve else fence
+        val loser = if (reserveFirst) fence else reserve
+        Executors.newSingleThreadExecutor().use { pool ->
+            val future =
+                tx.execute {
+                    service.execute(winner)
+                    val waiting = pool.submit<OpeningReply> { service.execute(loser) }
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (System.nanoTime() < deadline && !blocked()) Thread.sleep(10)
+                    assertTrue(blocked())
+                    waiting
+                }!!
+            val second = future.get(10, TimeUnit.SECONDS)
+            assertEquals(second, service.execute(loser))
+            if (reserveFirst) {
+                val id = reservation(service.execute(reserve))
+                assertTrue(second.body!!.contains("EXISTING_RESERVATION"))
+                assertEquals(id, reservation(second))
+                assertEffects(id, listOf("RESERVED"))
+            } else {
+                assertEquals("ASSET_RESERVE_REJECTED", second.error)
+                assertEquals(0, count("item_ledger_entry WHERE item_id=?", item))
+                assertEquals(
+                    1,
+                    count("asset_opening WHERE opening_id=? AND fenced AND reservation_id IS NULL", opening),
+                )
+            }
+        }
+    }
+
+    private fun blocked() =
+        db.queryForObject(
+            """
+            SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+            """.trimIndent(),
+            Boolean::class.java,
+        ) == true
+
+    @Test
+    fun `failure after saving result rolls back item ledger opening outbox and result`() {
+        lateinit var id: UUID
+        assertThrows(IllegalStateException::class.java) {
+            tx.executeWithoutResult {
+                id = reservation(service.execute(reserve))
+                assertEffects(id, listOf("RESERVED"))
+                error("before commit")
+            }
+        }
+        assertEquals(0, count("asset_opening WHERE opening_id=?", opening))
+        assertEquals(0, count("idempotency_record WHERE idempotency_key=?", opening))
+        assertEquals(1, count("inventory_item WHERE id=? AND status='AVAILABLE' AND version=1", item))
+        assertEffects(id, emptyList())
+        assertEquals(201, service.execute(reserve).status)
+    }
+
+    @Test
+    fun `owner rejection persists and missing reservation does not`() {
+        val wrong = reserve.copy(holder = newId())
+        assertEquals("ASSET_RESERVE_REJECTED", service.execute(wrong).error)
+        assertEquals(
+            "IDEMPOTENCY_KEY_MISMATCH",
+            assertThrows(AssetFailure::class.java) { service.execute(reserve) }.code,
+        )
+        assertEquals(
+            "RESOURCE_NOT_FOUND",
+            assertThrows(AssetFailure::class.java) {
+                service.execute(OpeningCommand(caller, OpeningAction.CONFIRM, newId()))
+            }.code,
+        )
+    }
+
+    @Test
+    fun `uncommitted reserve rejects duplicate and competing opening cannot reuse the item`() {
+        Executors.newSingleThreadExecutor().use { pool ->
+            tx.executeWithoutResult {
+                service.execute(reserve)
+                val duplicate =
+                    pool.submit<String> {
+                        assertThrows(AssetFailure::class.java) { service.execute(reserve) }.code
+                    }
+                assertEquals("IDEMPOTENCY_REQUEST_IN_PROGRESS", duplicate.get(5, TimeUnit.SECONDS))
+            }
+        }
+        val other = reserve.copy(key = newId())
+        val rejected = service.execute(other)
+        assertEquals("ASSET_RESERVE_REJECTED", rejected.error)
+        service.execute(OpeningCommand(caller, OpeningAction.RELEASE_BY_OPENING, opening))
+        assertEquals(rejected, service.execute(other))
+        assertEquals(201, service.execute(other.copy(key = newId())).status)
+    }
+
+    @Test
+    fun `relay restart after lost acknowledgement keeps event identity and key`() {
+        val id = reservation(service.execute(reserve))
+
+        @Suppress("UNCHECKED_CAST")
+        val kafka = mock(KafkaTemplate::class.java) as KafkaTemplate<String, String>
+        val records = mutableListOf<ProducerRecord<String, String>>()
+        `when`(kafka.send(any<ProducerRecord<String, String>>())).thenAnswer { invocation ->
+            records.add(invocation.getArgument(0))
+            CompletableFuture.completedFuture(mock(SendResult::class.java))
+        }
+        repeat(2) { attempt ->
+            tx.executeWithoutResult {
+                AssetOutboxRelay(JdbcClient.create(db), kafka).publish()
+                if (attempt == 0) it.setRollbackOnly()
+            }
+        }
+        assertEquals(2, records.size)
+        assertEquals(records.first().value(), records.last().value())
+        records.forEach {
+            assertEquals("asset.transaction.events", it.topic())
+            assertEquals(id.toString(), it.key())
+            assertEquals(
+                "application/cloudevents+json; charset=UTF-8",
+                String(it.headers().lastHeader("content-type").value()),
+            )
+        }
+    }
+
+    private fun reservation(reply: OpeningReply) =
+        UUID.fromString(mapper.readTree(reply.body!!).path("reservationId").asString())
+
+    private fun count(
+        from: String,
+        id: UUID,
+    ) = db.queryForObject("SELECT count(*) FROM $from", Int::class.java, id)
+
+    private fun assertEffects(
+        id: UUID,
+        states: List<String>,
+    ) {
+        assertEquals(states.size, count("item_ledger_entry WHERE item_id=?", item))
+        assertEquals(states.size, count("opening_transition WHERE reservation_id=?", id))
+        val events =
+            db
+                .queryForList(
+                    "SELECT payload FROM outbox_event WHERE partition_key=? ORDER BY sequence_number",
+                    String::class.java,
+                    id.toString(),
+                ).map { mapper.readTree(it) }
+        assertEquals(states, events.map { it.path("data").path("reservationStatus").asString() })
+        assertEquals(states.size, events.map { it.path("id").asString() }.distinct().size)
+        events.forEachIndexed { index, event ->
+            assertEquals("asset.reservation.changed.v1", event.path("type").asString())
+            assertEquals("reservation/$id", event.path("subject").asString())
+            assertEquals(id.toString(), event.path("partitionkey").asString())
+            val previous = event.path("data").path("previousStatus")
+            if (index == 0) assertTrue(previous.isNull) else assertEquals(states[index - 1], previous.asString())
+        }
+    }
+
+    companion object {
+        @JvmStatic @DynamicPropertySource
+        fun properties(registry: DynamicPropertyRegistry) = TestDatabase.register(registry)
+    }
+}
