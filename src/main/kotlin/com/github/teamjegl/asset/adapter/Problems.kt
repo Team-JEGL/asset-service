@@ -34,6 +34,7 @@ class Problems(
         val problem =
             when (failure) {
                 is AssetFailure -> {
+                    if (failure.code == "DEPENDENCY_UNAVAILABLE") response.setHeader("Retry-After", "1")
                     Problem(assetStatus(failure.code), failure.code)
                 }
 

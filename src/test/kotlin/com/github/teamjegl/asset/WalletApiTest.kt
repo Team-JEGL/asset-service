@@ -4,17 +4,21 @@ import com.github.teamjegl.asset.domain.newId
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito.doThrow
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import tools.jackson.databind.ObjectMapper
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.sql.SQLTransientConnectionException
+import javax.sql.DataSource
 
 abstract class WalletHttpFixture {
     @LocalServerPort
@@ -113,6 +117,31 @@ class WalletApiDefaultsTest : WalletHttpFixture() {
     ],
 )
 class WalletApiTest : WalletHttpFixture() {
+    @MockitoSpyBean
+    private lateinit var dataSource: DataSource
+
+    @Test
+    fun `connection failure returns a safe retry delay only for mutations`() {
+        doThrow(SQLTransientConnectionException("private-db-host")).`when`(dataSource).connection
+        for (response in listOf(call(issue, issuer, body), call(debit, spender, debitBody))) {
+            problem(response, 503, "DEPENDENCY_UNAVAILABLE")
+            assertEquals(listOf("1"), response.headers().allValues("Retry-After"))
+            assertTrue("private-db-host" !in response.body())
+        }
+        val read = call(balances, reader)
+        problem(read, 500, "INTERNAL_ERROR")
+        assertTrue(read.headers().allValues("Retry-After").isEmpty())
+    }
+
+    @Test
+    fun `unrelated transaction setup failure remains internal`() {
+        doThrow(IllegalStateException("private-config")).`when`(dataSource).connection
+        val response = call(issue, issuer, body)
+        problem(response, 500, "INTERNAL_ERROR")
+        assertTrue(response.headers().allValues("Retry-After").isEmpty())
+        assertTrue("private-config" !in response.body())
+    }
+
     @Test
     fun `only exact client currency reason and operation tuples are permitted`() {
         val before = counts()
