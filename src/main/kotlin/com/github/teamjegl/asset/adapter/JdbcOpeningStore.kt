@@ -40,6 +40,7 @@ class JdbcOpeningStore(
                             rs.getObject("opening_id", UUID::class.java),
                             rs.getObject("reservation_id", UUID::class.java),
                             rs.getString("status"),
+                            rs.getString("early_compensation_hash"),
                         )
                     },
                     command.key,
@@ -140,6 +141,22 @@ class JdbcOpeningStore(
         check(db.update("UPDATE asset_opening SET status=? WHERE reservation_id=?", status, reservation) == 1)
         record(command, row.id, reservation, status, if (confirm) "CONFIRM" else "RELEASE")
         return true
+    }
+
+    override fun bindEarlyCompensation(
+        reservation: UUID,
+        hash: String,
+    ) {
+        check(
+            db.update(
+                """
+                UPDATE asset_opening SET early_compensation_hash=?
+                WHERE reservation_id=? AND status='RESERVED' AND early_compensation_hash IS NULL
+                """.trimIndent(),
+                hash,
+                reservation,
+            ) == 1,
+        )
     }
 
     override fun pending(

@@ -119,10 +119,16 @@ class OpeningTest {
         val first = send(path, opening, 201, body)
         val id = UUID.fromString(mapper.readTree(first).path("reservationId").asString())
         send(path, opening, 422, body.replace(holder.toString(), newId().toString()))
+        val early = send("$path/$id/compensate", id, 409, """{"reason":"private"}""")
+        assertEquals("ASSET_COMPENSATION_PRECONDITION_FAILED", mapper.readTree(early).path("code").asString())
+        assertEquals(0, count("idempotency_record WHERE operation='OPENING_COMPENSATE' AND idempotency_key=?", id))
+        assertEquals(0, count("opening_pending_approval WHERE reservation_id=?", id))
+        send("$path/$id/compensate", id, 422, """{"reason":"different"}""")
         val confirmed = send("$path/$id/confirm", id, 200)
         assertEquals(confirmed, send("$path/$id/confirm", id, 200))
         assertEquals(first, send(path, opening, 201, body))
         send("$path/$id/release", id, 409)
+        send("$path/$id/compensate", id, 422, """{"reason":"different"}""")
         repeat(2) {
             val pending = send("$path/$id/compensate", id, 202, """{"reason":"private"}""")
             assertEquals("APPROVAL_PENDING", mapper.readTree(pending).path("result").asString())
@@ -278,6 +284,49 @@ class OpeningTest {
                 String(it.headers().lastHeader("content-type").value()),
             )
         }
+    }
+
+    @Test
+    fun `concurrent early and confirmed compensation retries share one pending case`() {
+        val id = reservation(service.execute(reserve))
+        val command = OpeningCommand(caller, OpeningAction.COMPENSATE, id, reason = "same")
+
+        fun retryUnderContention(expected: Int) {
+            Executors.newFixedThreadPool(3).use { pool ->
+                tx.executeWithoutResult {
+                    assertEquals(expected, service.execute(command).status)
+                    val retries =
+                        List(3) {
+                            pool.submit<String> {
+                                assertThrows(AssetFailure::class.java) { service.execute(command) }.code
+                            }
+                        }
+                    retries.forEach { assertEquals("IDEMPOTENCY_REQUEST_IN_PROGRESS", it.get(5, TimeUnit.SECONDS)) }
+                }
+            }
+            assertEquals(expected, service.execute(command).status)
+        }
+        retryUnderContention(409)
+        assertEquals(0, count("opening_pending_approval WHERE reservation_id=?", id))
+        assertEquals(200, service.execute(OpeningCommand(caller, OpeningAction.CONFIRM, id)).status)
+        retryUnderContention(202)
+        assertEquals(1, count("opening_pending_approval WHERE reservation_id=?", id))
+        assertEquals(0, count("idempotency_record WHERE operation='OPENING_COMPENSATE' AND idempotency_key=?", id))
+        assertEffects(id, listOf("RESERVED", "CONFIRMED"))
+    }
+
+    @Test
+    fun `released reservation still stores definitive compensation rejection`() {
+        val id = reservation(service.execute(reserve))
+        val command = OpeningCommand(caller, OpeningAction.COMPENSATE, id, reason = "same")
+        assertEquals(409, service.execute(command).status)
+        service.execute(OpeningCommand(caller, OpeningAction.RELEASE, id))
+        val rejection = service.execute(command)
+        assertEquals("ASSET_COMPENSATION_PRECONDITION_FAILED", rejection.error)
+        assertEquals(rejection, service.execute(command))
+        assertEquals(1, count("idempotency_record WHERE operation='OPENING_COMPENSATE' AND idempotency_key=?", id))
+        assertEquals(0, count("opening_pending_approval WHERE reservation_id=?", id))
+        assertEffects(id, listOf("RESERVED", "RELEASED"))
     }
 
     private fun reservation(reply: OpeningReply) =

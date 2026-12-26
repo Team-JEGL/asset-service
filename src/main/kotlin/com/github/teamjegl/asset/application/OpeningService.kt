@@ -44,6 +44,7 @@ data class OpeningRow(
     val id: UUID,
     val reservation: UUID?,
     val status: String?,
+    val earlyCompensationHash: String? = null,
 )
 
 interface OpeningStore {
@@ -58,6 +59,11 @@ interface OpeningStore {
         row: OpeningRow,
         confirm: Boolean,
     ): Boolean
+
+    fun bindEarlyCompensation(
+        reservation: UUID,
+        hash: String,
+    )
 
     fun pending(
         reservation: UUID,
@@ -89,13 +95,22 @@ class OpeningService(
         }
         val row = store.lock(command)
         val reply = decide(command, row, hash)
-        if (reply.status != PENDING &&
-            !(row.reservation == null && command.action == OpeningAction.RELEASE_BY_OPENING)
-        ) {
+        if (isTerminal(command, row, reply)) {
             results.save(scope, StoredIdempotencyResult(hash, reply.status, reply.error, reply.body, clock.instant()))
         }
         return reply
     }
+
+    private fun isTerminal(
+        command: OpeningCommand,
+        row: OpeningRow,
+        reply: OpeningReply,
+    ): Boolean =
+        when (command.action) {
+            OpeningAction.COMPENSATE -> row.status != "RESERVED" && reply.status != PENDING
+            OpeningAction.RELEASE_BY_OPENING -> row.reservation != null
+            else -> true
+        }
 
     private fun decide(
         command: OpeningCommand,
@@ -125,14 +140,27 @@ class OpeningService(
             }
 
             OpeningAction.COMPENSATE -> {
-                if (row.status == "CONFIRMED") {
-                    store.pending(command.key, hash)
-                    success("APPROVAL_PENDING", command.key, PENDING)
-                } else {
-                    rejected("ASSET_COMPENSATION_PRECONDITION_FAILED")
-                }
+                compensate(row, hash)
             }
         }
+
+    private fun compensate(
+        row: OpeningRow,
+        hash: String,
+    ): OpeningReply {
+        val id = requireNotNull(row.reservation)
+        if (row.earlyCompensationHash != null && row.earlyCompensationHash != hash) {
+            throw AssetFailure("IDEMPOTENCY_KEY_MISMATCH")
+        }
+        if (row.status == "CONFIRMED") {
+            store.pending(id, hash)
+            return success("APPROVAL_PENDING", id, PENDING)
+        }
+        if (row.status == "RESERVED" && row.earlyCompensationHash == null) {
+            store.bindEarlyCompensation(id, hash)
+        }
+        return rejected("ASSET_COMPENSATION_PRECONDITION_FAILED")
+    }
 
     private fun release(
         command: OpeningCommand,

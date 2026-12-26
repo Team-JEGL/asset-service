@@ -118,6 +118,11 @@ confirm and release transitions append item ledger, transition history and
 `asset.reservation.changed.v1` outbox records in the same transaction as the result.
 Absence is observational. Replaying a historical result does not report current state.
 
+Compensation while RESERVED returns 409 without recording a terminal result or opening an
+approval case. Only the request fingerprint is bound under the reservation lock. The same
+key and body are evaluated again after confirmation (202), while changed input returns 422.
+A RELEASED reservation still produces a definitive, replayable rejection.
+
 A confirmed reservation has at most one pending compensation case. Repeated matching requests
 return 202 without a terminal result, approval decision, payout or event. The reason is
 fingerprinted, never copied into audit or event data. Approval rules, compensation form,
