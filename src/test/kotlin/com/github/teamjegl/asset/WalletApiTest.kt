@@ -17,6 +17,7 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.sql.SQLException
 import java.sql.SQLTransientConnectionException
 import javax.sql.DataSource
 
@@ -119,6 +120,14 @@ class WalletApiDefaultsTest : WalletHttpFixture() {
 class WalletApiTest : WalletHttpFixture() {
     @MockitoSpyBean
     private lateinit var dataSource: DataSource
+
+    @Test
+    fun `closed pool without SQL state is unavailable`() {
+        doThrow(SQLException("pool closed")).`when`(dataSource).connection
+        val response = call(issue, issuer, body)
+        problem(response, 503, "DEPENDENCY_UNAVAILABLE")
+        assertEquals(listOf("1"), response.headers().allValues("Retry-After"))
+    }
 
     @Test
     fun `connection failure returns a safe retry delay only for mutations`() {

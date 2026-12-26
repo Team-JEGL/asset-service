@@ -21,6 +21,7 @@ import org.springframework.http.ResponseEntity
 import org.springframework.jdbc.CannotGetJdbcConnectionException
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.oauth2.jwt.Jwt
+import org.springframework.transaction.CannotCreateTransactionException
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
@@ -75,6 +76,7 @@ class WalletController(
             val unavailable =
                 generateSequence<Throwable>(failure) { it.cause }.any {
                     it is CannotGetJdbcConnectionException ||
+                        (it is CannotCreateTransactionException && it.cause is SQLException) ||
                         it is SQLTransientConnectionException ||
                         it is SQLNonTransientConnectionException ||
                         (it is SQLException && it.sqlState?.startsWith("08") == true)
