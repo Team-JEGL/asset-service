@@ -205,8 +205,7 @@ class WalletApiTest : WalletHttpFixture() {
         assertEquals(before, counts())
     }
 
-    @Test
-    fun `committed responses follow OpenAPI and replay the original snapshot`() {
+    private fun seedCurrency() {
         db
             .sql(
                 """
@@ -214,6 +213,65 @@ class WalletApiTest : WalletHttpFixture() {
                 VALUES ('tmp-http', 'HTTP', 0, true, now(), now()) ON CONFLICT DO NOTHING
                 """.trimIndent(),
             ).update()
+    }
+
+    @Test
+    fun `session loss during statement and commit rolls back and allows safe retry`() {
+        seedCurrency()
+        db
+            .sql(
+                """
+                CREATE FUNCTION stop_wallet_test_session() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_terminate_backend(pg_backend_pid());
+                    RETURN NEW;
+                END;
+                $$
+                """.trimIndent(),
+            ).update()
+        try {
+            for (timing in listOf("IMMEDIATE", "DEFERRED")) {
+                checkInterruptedMutation(timing, issue, issuer, body)
+                checkInterruptedMutation(timing, debit, spender, debitBody)
+            }
+        } finally {
+            db.sql("DROP FUNCTION stop_wallet_test_session()").update()
+        }
+    }
+
+    private fun checkInterruptedMutation(
+        timing: String,
+        path: String,
+        token: String,
+        payload: String,
+    ) {
+        val key = newId().toString()
+        val before = counts()
+        db
+            .sql(
+                """
+                CREATE CONSTRAINT TRIGGER interrupt_test_wallet AFTER INSERT ON wallet_ledger_entry
+                DEFERRABLE INITIALLY $timing FOR EACH ROW WHEN (NEW.idempotency_key = '$key'::uuid)
+                EXECUTE FUNCTION stop_wallet_test_session()
+                """.trimIndent(),
+            ).update()
+        val failure =
+            try {
+                call(path, token, payload, key)
+            } finally {
+                db.sql("DROP TRIGGER interrupt_test_wallet ON wallet_ledger_entry").update()
+            }
+        problem(failure, 503, "DEPENDENCY_UNAVAILABLE")
+        assertEquals(listOf("1"), failure.headers().allValues("Retry-After"))
+        assertEquals(before, counts())
+        val retry = call(path, token, payload, key)
+        assertEquals(201, retry.statusCode(), retry.body())
+        assertEquals(retry.body(), call(path, token, payload, key).body())
+    }
+
+    @Test
+    fun `committed responses follow OpenAPI and replay the original snapshot`() {
+        seedCurrency()
         val key = newId().toString()
         val issued = call(issue, issuer, body, key)
         assertEquals(201, issued.statusCode(), issued.body())

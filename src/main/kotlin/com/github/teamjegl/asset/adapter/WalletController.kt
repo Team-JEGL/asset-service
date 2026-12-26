@@ -22,6 +22,7 @@ import org.springframework.jdbc.CannotGetJdbcConnectionException
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.transaction.CannotCreateTransactionException
+import org.springframework.transaction.TransactionSystemException
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
@@ -77,8 +78,10 @@ class WalletController(
         } catch (failure: NestedRuntimeException) {
             val unavailable =
                 generateSequence<Throwable>(failure) { it.cause }.any {
+                    val cause = it.cause
                     it is CannotGetJdbcConnectionException ||
                         (it is CannotCreateTransactionException && it.cause is SQLException) ||
+                        (it is TransactionSystemException && cause is SQLException && cause.sqlState == null) ||
                         it is SQLTransientConnectionException ||
                         it is SQLNonTransientConnectionException ||
                         (it is SQLException && it.sqlState in postgresShutdownStates) ||
