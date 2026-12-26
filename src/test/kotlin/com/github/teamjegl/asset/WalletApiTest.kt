@@ -8,6 +8,7 @@ import org.mockito.Mockito.doThrow
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.dao.DataAccessResourceFailureException
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
@@ -120,6 +121,22 @@ class WalletApiDefaultsTest : WalletHttpFixture() {
 class WalletApiTest : WalletHttpFixture() {
     @MockitoSpyBean
     private lateinit var dataSource: DataSource
+
+    @Test
+    fun `postgres shutdown states are retryable but cancellation is not`() {
+        for (state in listOf("57P01", "57P02", "57P03", "57014")) {
+            val failure = DataAccessResourceFailureException("statement failed", SQLException("private-host", state))
+            doThrow(failure).`when`(dataSource).connection
+            val response = call(issue, issuer, body)
+            if (state == "57014") {
+                problem(response, 500, "INTERNAL_ERROR")
+                assertTrue(response.headers().allValues("Retry-After").isEmpty())
+            } else {
+                problem(response, 503, "DEPENDENCY_UNAVAILABLE")
+                assertEquals(listOf("1"), response.headers().allValues("Retry-After"))
+            }
+        }
+    }
 
     @Test
     fun `closed pool without SQL state is unavailable`() {

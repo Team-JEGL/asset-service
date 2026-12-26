@@ -36,6 +36,8 @@ import java.sql.SQLNonTransientConnectionException
 import java.sql.SQLTransientConnectionException
 import java.util.UUID
 
+private val postgresShutdownStates = setOf("57P01", "57P02", "57P03")
+
 @RestController
 class WalletController(
     properties: AssetProperties,
@@ -79,6 +81,7 @@ class WalletController(
                         (it is CannotCreateTransactionException && it.cause is SQLException) ||
                         it is SQLTransientConnectionException ||
                         it is SQLNonTransientConnectionException ||
+                        (it is SQLException && it.sqlState in postgresShutdownStates) ||
                         (it is SQLException && it.sqlState?.startsWith("08") == true)
                 }
             if (!unavailable) throw failure
