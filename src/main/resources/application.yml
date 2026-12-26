@@ -1,0 +1,47 @@
+server:
+  forward-headers-strategy: none
+
+spring:
+  application:
+    name: asset-service
+  datasource:
+    hikari:
+      maximum-pool-size: ${ASSET_DB_MAX_POOL_SIZE:5}
+  kafka:
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+  jackson:
+    deserialization:
+      fail-on-null-for-primitives: true
+      fail-on-unknown-properties: true
+      accept-float-as-int: false
+  mvc:
+    problemdetails:
+      enabled: true
+
+asset:
+  security:
+    issuer: ${ASSET_JWT_ISSUER}
+    jwk-set-uri: ${ASSET_JWT_JWK_SET_URI:}
+    audience: ${ASSET_JWT_AUDIENCE:asset-service}
+  kafka:
+    enabled: ${ASSET_KAFKA_ENABLED:true}
+  # Feature flag asset.admin-item-grant (D-V41-99). Default OFF; enable only in approved test environments.
+  # Pending decisions: Q-36 (issuance policy/quota), D-B16 (admin role mapping).
+  admin-item-grant:
+    enabled: ${ASSET_ADMIN_ITEM_GRANT_ENABLED:false}
+    # Server allowlist of grantable entitlement definition UUIDs (x-pending-decision: Q-36). Default empty.
+    allowed-definition-ids: ${ASSET_GRANT_ALLOWED_DEFINITION_IDS:}
+  # Currency defaults confirmed by D-V41-116 (Q-26): internal code POINT, display name G.
+  currency:
+    default-code: ${ASSET_DEFAULT_CURRENCY_CODE:POINT}
+    default-display-name: ${ASSET_DEFAULT_CURRENCY_DISPLAY_NAME:G}
+  # Wallet feature flags (D-V41-98, D-V41-118). Both default OFF.
+  # Real-currency transfer stays disabled (0-amount virtual ledger only) until explicit Q-36 decision.
+  wallet:
+    internal-api:
+      enabled: ${ASSET_WALLET_INTERNAL_API_ENABLED:false}
+    real-currency-transfer:
+      enabled: ${ASSET_WALLET_REAL_CURRENCY_TRANSFER_ENABLED:false}
