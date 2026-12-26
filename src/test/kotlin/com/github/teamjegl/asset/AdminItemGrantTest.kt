@@ -359,7 +359,8 @@ class AdminItemGrantTest {
 
         ensureDefinition(ALLOWED_DEF_ID, "opening-ticket-allowed", active = true)
         val emojiNote251 = "\uD83C\uDF89".repeat(251)
-        val emojiRes = postGrant(newId(), newId(), grantPayload(newId(), ALLOWED_DEF_ID, "E2E_TEST_SETUP", emojiNote251))
+        val emojiRes =
+            postGrant(newId(), newId(), grantPayload(newId(), ALLOWED_DEF_ID, "E2E_TEST_SETUP", emojiNote251))
         assertEquals(201, emojiRes.statusCode())
 
         val emojiNote501 = "\uD83C\uDF89".repeat(501)
