@@ -60,11 +60,19 @@ class Problems(
     private fun assetStatus(code: String): Int =
         when (code) {
             "VALIDATION_FAILED", "PAGINATION_CURSOR_INVALID" -> 400
+
             "AUTH_UNAUTHENTICATED" -> 401
-            "AUTH_FORBIDDEN", "AUTH_INSUFFICIENT_SCOPE", "AUTH_MFA_REQUIRED" -> 403
+
+            "AUTH_FORBIDDEN", "AUTH_INSUFFICIENT_SCOPE", "AUTH_MFA_REQUIRED",
+            "ASSET_ISSUANCE_NOT_PERMITTED", "ASSET_DEBIT_NOT_PERMITTED",
+            -> 403
+
             "RESOURCE_NOT_FOUND" -> 404
+
             "IDEMPOTENCY_KEY_MISMATCH" -> 422
+
             "DEPENDENCY_UNAVAILABLE" -> 503
+
             else -> 409
         }
 

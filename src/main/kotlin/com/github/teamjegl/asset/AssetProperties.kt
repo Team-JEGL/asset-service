@@ -36,7 +36,15 @@ data class AssetProperties(
         val defaultDisplayName: String = "G",
     )
 
+    data class WalletPermission(
+        val clientId: String,
+        val currencyId: String,
+        val reasonCode: String,
+    )
+
     data class WalletProperties(
+        val issuancePermissions: Set<WalletPermission> = emptySet(),
+        val debitPermissions: Set<WalletPermission> = emptySet(),
         val internalApi: FeatureFlag = FeatureFlag(),
         /** D-V41-118 (Q-36): real-currency transfer remains OFF; only 0-amount virtual ledger is permitted. */
         val realCurrencyTransfer: FeatureFlag = FeatureFlag(),
