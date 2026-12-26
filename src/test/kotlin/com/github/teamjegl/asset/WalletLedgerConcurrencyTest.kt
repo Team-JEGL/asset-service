@@ -1,7 +1,9 @@
 package com.github.teamjegl.asset
 
+import com.github.teamjegl.asset.adapter.JdbcIdempotencyStore
 import com.github.teamjegl.asset.application.IdempotencyScope
 import com.github.teamjegl.asset.application.IdempotencyStore
+import com.github.teamjegl.asset.application.StoredIdempotencyResult
 import com.github.teamjegl.asset.application.WalletLedgerService
 import com.github.teamjegl.asset.domain.AssetFailure
 import com.github.teamjegl.asset.domain.MAX_SAFE_INTEGER
@@ -11,6 +13,7 @@ import com.github.teamjegl.asset.domain.WalletLedgerEntryType
 import com.github.teamjegl.asset.domain.WalletMutationCommand
 import com.github.teamjegl.asset.domain.WalletMutationOutcome
 import com.github.teamjegl.asset.domain.newId
+import com.github.teamjegl.asset.domain.sha256Hex
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -19,7 +22,11 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestConfiguration
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Primary
 import org.springframework.dao.DataIntegrityViolationException
+import org.springframework.dao.DuplicateKeyException
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
@@ -27,6 +34,7 @@ import org.springframework.transaction.support.TransactionTemplate
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -43,6 +51,107 @@ class WalletLedgerConcurrencyTest {
 
     @Autowired
     private lateinit var txTemplate: TransactionTemplate
+
+    @TestConfiguration(proxyBeanMethods = false)
+    class FailureConfig {
+        @Bean
+        @Primary
+        fun failingStore(delegate: JdbcIdempotencyStore): IdempotencyStore =
+            object : IdempotencyStore by delegate {
+                override fun save(
+                    scope: IdempotencyScope,
+                    result: StoredIdempotencyResult,
+                ) {
+                    delegate.save(scope, result)
+                    // Force a real primary key violation after all four writes.
+                    if (scope.callerId == "client:duplicate-save") delegate.save(scope, result)
+                }
+            }
+    }
+
+    @Test
+    fun `failed idempotency save rolls back balance ledger audit and snapshot`() {
+        seedCurrency()
+        val cmd = command("duplicate-save", newId(), "tmp-test", 10L)
+        assertThrows(DuplicateKeyException::class.java) { service.issue(cmd) }
+        assertTrue(service.listBalances(cmd.ownerId).isEmpty())
+        assertTrue(service.listLedgerEntries(cmd.ownerId, cmd.currencyId).isEmpty())
+        assertEquals(0L, countAudits(cmd.ownerId, cmd.currencyId))
+        assertEquals(0L, countSnapshots(cmd))
+    }
+
+    @Test
+    fun `concurrent first issues create one balance and retain every credit`() {
+        seedCurrency()
+        val cmd = command(ownerId = newId(), currencyId = "tmp-test", amount = 10L)
+        val results = raceIssues { cmd.copy(idempotencyKey = newId()) }
+        assertTrue(results.all { it is WalletMutationOutcome.Committed && !it.replayed })
+        assertEquals(results.size * cmd.amount, service.listBalances(cmd.ownerId).single().available)
+        assertEquals(results.size, service.listLedgerEntries(cmd.ownerId, cmd.currencyId).size)
+        assertEquals(results.size.toLong(), countAudits(cmd.ownerId, cmd.currencyId))
+        assertTrue(service.verifyBalanceInvariant(cmd.ownerId, cmd.currencyId).consistent)
+    }
+
+    @Test
+    fun `concurrent identical issues commit once and replay the same snapshot`() {
+        seedCurrency()
+        val cmd = command(ownerId = newId(), currencyId = "tmp-test", amount = 10L)
+        val results = raceIssues { cmd }
+        val first = results.filterIsInstance<WalletMutationOutcome.Committed>().single { !it.replayed }
+        val replay = first.copy(replayed = true)
+        assertTrue(results.all { it === first || it == WalletMutationOutcome.InProgress || it == replay })
+        assertEquals(replay, service.issue(cmd))
+        assertEquals(cmd.amount, service.listBalances(cmd.ownerId).single().available)
+        assertEquals(first.entry, service.listLedgerEntries(cmd.ownerId, cmd.currencyId).single())
+        assertEquals(1L, countAudits(cmd.ownerId, cmd.currencyId))
+        assertEquals(1L, countSnapshots(cmd))
+    }
+
+    @Test
+    fun `caller ids preserve short clients and isolate long clients sharing a key`() {
+        seedCurrency()
+        val cmd = command(ownerId = newId(), currencyId = "tmp-test", amount = 1L)
+        val clients = (248..255).map { "a".repeat(it) } + ("a".repeat(254) + "b")
+        for (client in clients) {
+            val request = cmd.copy(clientId = client)
+            val first = service.issue(request) as WalletMutationOutcome.Committed
+            assertFalse(first.replayed)
+            val expected = if (client.length == 248) "client:$client" else "client-sha256:${sha256Hex(client)}"
+            assertEquals(expected, first.entry.callerId)
+            assertEquals(client, service.findAuditByEntryId(first.entry.id)?.clientId)
+            assertEquals(first.copy(replayed = true), service.issue(request))
+        }
+        assertEquals(clients.size.toLong(), countSnapshots(cmd))
+        assertThrows(AssetFailure::class.java) { cmd.copy(clientId = "a".repeat(256)) }
+    }
+
+    private fun raceIssues(command: () -> WalletMutationCommand): List<WalletMutationOutcome> {
+        val participants = 8
+        val barrier = CyclicBarrier(participants)
+        val pool = Executors.newFixedThreadPool(participants)
+        try {
+            val futures =
+                List(participants) {
+                    pool.submit(
+                        Callable {
+                            val request = command()
+                            barrier.await(10, TimeUnit.SECONDS)
+                            service.issue(request)
+                        },
+                    )
+                }
+            return futures.map { it.get(30, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun countSnapshots(cmd: WalletMutationCommand): Long =
+        db
+            .sql("SELECT COUNT(*) FROM idempotency_record WHERE idempotency_key = :key")
+            .param("key", cmd.idempotencyKey)
+            .query(Long::class.javaObjectType)
+            .single()
 
     @Test
     fun `unknown and inactive currency rejections replay without writes`() {

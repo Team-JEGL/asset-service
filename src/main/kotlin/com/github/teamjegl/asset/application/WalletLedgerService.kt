@@ -120,7 +120,7 @@ class WalletLedgerService(
         entryType: WalletLedgerEntryType,
         applyTransition: (WalletBalance, Instant) -> BalanceTransition,
     ): WalletMutationOutcome {
-        val scope = IdempotencyScope("client:${command.clientId}", entryType.operation, command.idempotencyKey)
+        val scope = IdempotencyScope(command.callerId(), entryType.operation, command.idempotencyKey)
         val requestHash = command.requestHash()
         val now = clock.instant().truncatedTo(ChronoUnit.MILLIS)
 
