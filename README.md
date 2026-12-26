@@ -1,6 +1,6 @@
 # asset-service
 
-A1 Core manages item definitions, inventory, User Locks and administrator grants. Wallet support in this PR is limited to the database schema and invariant tests.
+A1 Core manages item definitions, inventory, User Locks and administrator grants. It also supports internal issuance, debit and balance queries for temporary currencies.
 
 Built with Gradle 9.7.0, Kotlin 2.4.21, Spring Boot 4.2.0, JVM 25, PostgreSQL (Flyway), and Kafka.
 
@@ -30,8 +30,22 @@ Built with Gradle 9.7.0, Kotlin 2.4.21, Spring Boot 4.2.0, JVM 25, PostgreSQL (F
 - **Transactional outbox relay skeleton**:
   - `outbox_event` table and relay scaffold prepared for future CloudEvents publishing.
 
+### Internal wallets
+
+Service tokens require the scope for each route. User tokens are rejected.
+
+| Route | Scope |
+| --- | --- |
+| `POST /api/v1/internal/wallets/issuances` | `asset.wallet:issue` |
+| `POST /api/v1/internal/wallets/debits` | `asset.wallet:debit` |
+| `GET /api/v1/internal/users/{userId}/wallet/balances` | `asset.wallet:read` |
+
+Only `tmp-` currencies are exposed. Mutations require an exact client, currency and reason match in
+`asset.wallet.issuance-permissions` or `asset.wallet.debit-permissions`. Both lists default to empty.
+Successful mutations commit the balance, ledger entry, audit record and idempotency result together.
+An insufficient debit records the rejection for replay without creating a balance row.
+
 ### Explicitly Deferred (Out of A1 Core PR)
-- **Wallet issuance, debit and ledger application service** and **D-V41-98 internal wallet HTTP APIs** are preserved separately for the next PR. These include `POST /api/v1/internal/wallets/issuances`, `POST /api/v1/internal/wallets/debits` and `GET /api/v1/internal/users/{userId}/wallet/balances`. Wallet flags default to OFF. Real-currency transfers remain OFF under D-V41-118.
 - **A2 opening reservation APIs**: reservation, confirmation, release, and compensation flows defined in `asset-opening-v0.1.0`.
 - **auth-service scope registration**: registering `asset.inventory:read`, `asset.inventory:write`, `asset.item:grant`, `asset.wallet:issue`, `asset.wallet:debit`, and `asset.wallet:read` scopes and client allowlists in `auth-service`.
 - **Kafka topic/ACL & platform-common envelope (AD7)**: topic creation, broker ACLs, and CloudEvents envelope alignment (`asset.transaction.events`, `asset.item.granted.v1`).
@@ -61,7 +75,7 @@ Admin grant and wallet flags default to `false` (OFF), and allowlists default to
 | `asset.admin-item-grant.allowed-definition-ids` | `ASSET_GRANT_ALLOWED_DEFINITION_IDS` | `""` *(empty)* | Comma-separated UUID v7 allowlist of grantable item definitions |
 | `asset.currency.default-code` | `ASSET_DEFAULT_CURRENCY_CODE` | `POINT` | Base internal currency code (D-V41-116) |
 | `asset.currency.default-display-name` | `ASSET_DEFAULT_CURRENCY_DISPLAY_NAME` | `G` | Base currency display name (D-V41-116 / Q-26) |
-| `asset.wallet.internal-api.enabled` | `ASSET_WALLET_INTERNAL_API_ENABLED` | `false` | Reserved for the internal wallet API (D-V41-98); default OFF |
+| `asset.wallet.internal-api.enabled` | `ASSET_WALLET_INTERNAL_API_ENABLED` | `false` | Internal wallet API; default OFF |
 | `asset.wallet.real-currency-transfer.enabled` | `ASSET_WALLET_REAL_CURRENCY_TRANSFER_ENABLED` | `false` | Feature flag for real-currency transfer (D-V41-118); default OFF (0-amount virtual ledger only) |
 | `spring.datasource.hikari.maximum-pool-size` | `ASSET_DB_MAX_POOL_SIZE` | `5` | HikariCP max connection pool size |
 

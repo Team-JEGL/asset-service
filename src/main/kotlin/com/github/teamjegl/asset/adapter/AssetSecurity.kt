@@ -68,17 +68,21 @@ class AssetSecurity(
                 it
                     .requestMatchers(HttpMethod.POST, "/api/v1/admin/items/grants")
                     .access(adminAccess("asset.item:grant"))
+                it
+                    .requestMatchers(HttpMethod.POST, "/api/v1/internal/wallets/issuances")
+                    .access(serviceAccess("asset.wallet:issue"))
+                it
+                    .requestMatchers(HttpMethod.POST, "/api/v1/internal/wallets/debits")
+                    .access(serviceAccess("asset.wallet:debit"))
+                it
+                    .requestMatchers(HttpMethod.GET, "/api/v1/internal/users/{userId}/wallet/balances")
+                    .access(serviceAccess("asset.wallet:read"))
                 it.anyRequest().denyAll()
             }.oauth2ResourceServer {
                 it.jwt { }
                 it.authenticationEntryPoint { request, response, _ ->
-                    val challenge =
-                        if (request.getHeader("Authorization").isNullOrBlank()) {
-                            "Bearer"
-                        } else {
-                            "Bearer error=\"invalid_token\""
-                        }
-                    response.setHeader("WWW-Authenticate", challenge)
+                    val missing = request.getHeader("Authorization").isNullOrBlank()
+                    response.setHeader("WWW-Authenticate", if (missing) "Bearer" else "Bearer error=\"invalid_token\"")
                     problems.write(request, response, 401, "AUTH_UNAUTHENTICATED")
                 }
                 it.accessDeniedHandler { request, response, _ ->
@@ -108,7 +112,17 @@ class AssetSecurity(
         return http.build()
     }
 
-    private fun userAccess(scope: String): AuthorizationManager<RequestAuthorizationContext> =
+    private fun userAccess(scope: String) = scopedAccess(scope, ::isUserToken)
+
+    private fun serviceAccess(scope: String) =
+        scopedAccess(scope) { jwt ->
+            jwt.subject == jwt.claims["client_id"] && userClaims.none(jwt.claims::containsKey)
+        }
+
+    private fun scopedAccess(
+        scope: String,
+        accepts: (Jwt) -> Boolean,
+    ): AuthorizationManager<RequestAuthorizationContext> =
         AuthorizationManager { authentication, context ->
             val token = authentication.get() as? JwtAuthenticationToken
             val granted =
@@ -117,7 +131,7 @@ class AssetSecurity(
                         false
                     }
 
-                    !isUserToken(token.token) -> {
+                    !accepts(token.token) -> {
                         context.request.setAttribute(ATTR_DENY_CODE, "AUTH_FORBIDDEN")
                         false
                     }
