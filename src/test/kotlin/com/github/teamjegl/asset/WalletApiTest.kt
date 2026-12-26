@@ -1,0 +1,197 @@
+package com.github.teamjegl.asset
+
+import com.github.teamjegl.asset.domain.newId
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import tools.jackson.databind.ObjectMapper
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+
+abstract class WalletHttpFixture {
+    @LocalServerPort
+    private var port: Int = 0
+
+    @Autowired
+    protected lateinit var mapper: ObjectMapper
+
+    @Autowired
+    protected lateinit var db: JdbcClient
+
+    private val http = HttpClient.newHttpClient()
+    protected val owner = newId()
+    protected val issue = "/wallets/issuances"
+    protected val debit = "/wallets/debits"
+    protected val balances = "/users/$owner/wallet/balances"
+    protected val issuer = MockIssuer.serviceToken("test-service", "asset.wallet:issue")
+    protected val spender = MockIssuer.serviceToken("test-service", "asset.wallet:debit")
+    protected val reader = MockIssuer.serviceToken("test-service", "asset.wallet:read")
+    protected val body =
+        """{"ownerRef":{"type":"USER","id":"$owner"},"currencyId":"tmp-http","amount":10,
+        "reasonCode":"TEST_ISSUE","causeRef":{"namespace":"test","type":"order","id":"abc"}}"""
+    protected val debitBody = body.replace("TEST_ISSUE", "TEST_DEBIT")
+
+    protected fun call(
+        path: String,
+        token: String?,
+        payload: String? = null,
+        key: String? = newId().toString(),
+    ): HttpResponse<String> {
+        val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/internal$path"))
+        if (token != null) builder.header("Authorization", "Bearer $token")
+        if (payload != null) {
+            if (key != null) builder.header("Idempotency-Key", key)
+            builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(payload))
+        }
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofString())
+    }
+
+    protected fun problem(
+        response: HttpResponse<String>,
+        status: Int,
+        code: String,
+    ) {
+        assertEquals(status, response.statusCode(), response.body())
+        assertEquals(code, mapper.readTree(response.body()).path("code").asString())
+        assertEquals(emptyList<String>(), ProblemContract.violations(response.body()))
+    }
+
+    protected fun counts() =
+        listOf("wallet_balance", "wallet_ledger_entry", "wallet_audit_record", "idempotency_record").map {
+            db.sql("SELECT count(*) FROM $it").query(Long::class.javaObjectType).single()
+        }
+
+    companion object {
+        @JvmStatic
+        @DynamicPropertySource
+        fun register(registry: DynamicPropertyRegistry) = TestDatabase.register(registry)
+    }
+}
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class WalletApiDefaultsTest : WalletHttpFixture() {
+    @Test
+    fun `service identity and exact scope precede the disabled flag`() {
+        val before = counts()
+        val user = MockIssuer.userToken(owner.toString(), "asset.wallet:issue asset.wallet:read asset.wallet:debit")
+        problem(call(issue, null, body), 401, "AUTH_UNAUTHENTICATED")
+        problem(call(issue, user, body), 403, "AUTH_FORBIDDEN")
+        problem(call(debit, user, body), 403, "AUTH_FORBIDDEN")
+        problem(call(balances, user), 403, "AUTH_FORBIDDEN")
+        for (claim in listOf("sid", "amr", "roles", "auth_time", "sub")) {
+            val mixed = MockIssuer.serviceToken("test-service", "asset.wallet:read", mapOf(claim to "other"))
+            problem(call(balances, mixed), 403, "AUTH_FORBIDDEN")
+        }
+        problem(call(issue, spender, body), 403, "AUTH_INSUFFICIENT_SCOPE")
+        problem(call(debit, reader, body), 403, "AUTH_INSUFFICIENT_SCOPE")
+        problem(call(balances, issuer), 403, "AUTH_INSUFFICIENT_SCOPE")
+        problem(call(issue, issuer, "{}", null), 409, "ASSET_FEATURE_DISABLED")
+        problem(call(debit, spender, debitBody), 409, "ASSET_FEATURE_DISABLED")
+        problem(call(balances, reader), 409, "ASSET_FEATURE_DISABLED")
+        assertEquals(before, counts())
+    }
+}
+
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "asset.wallet.internal-api.enabled=true",
+        "asset.wallet.issuance-permissions[0].client-id=test-service",
+        "asset.wallet.issuance-permissions[0].currency-id=tmp-http",
+        "asset.wallet.issuance-permissions[0].reason-code=TEST_ISSUE",
+        "asset.wallet.debit-permissions[0].client-id=test-service",
+        "asset.wallet.debit-permissions[0].currency-id=tmp-http",
+        "asset.wallet.debit-permissions[0].reason-code=TEST_DEBIT",
+    ],
+)
+class WalletApiTest : WalletHttpFixture() {
+    @Test
+    fun `only exact client currency reason and operation tuples are permitted`() {
+        val before = counts()
+        val other = MockIssuer.serviceToken("other", "asset.wallet:issue")
+        problem(call(issue, other, body), 403, "ASSET_ISSUANCE_NOT_PERMITTED")
+        problem(call(issue, issuer, body.replace("tmp-http", "tmp-other")), 403, "ASSET_ISSUANCE_NOT_PERMITTED")
+        problem(call(issue, issuer, debitBody), 403, "ASSET_ISSUANCE_NOT_PERMITTED")
+        problem(call(debit, spender, body), 403, "ASSET_DEBIT_NOT_PERMITTED")
+        assertEquals(before, counts())
+    }
+
+    @Test
+    fun `invalid inputs cannot reach the ledger`() {
+        val before = counts()
+        val amounts = listOf("0", "-1", "1.1", "9007199254740992", "18446744073709551617", "\"1\"", "null")
+        val malformed =
+            listOf(
+                body.replace("tmp-http", "POINT"),
+                body.replace("USER", "GROUP"),
+                body.replace(owner.toString(), "bad"),
+                body.replace("TEST_ISSUE", "free text"),
+                body.replace("\"abc\"", "123"),
+                body.replace("\"abc\"", "\"abc\",\"extra\":1"),
+                body.replace("\"amount\":10", "\"amount\":1,\"amount\":10"),
+                "$body {}",
+                "{",
+            )
+        for (payload in malformed + amounts.map { body.replace(":10,", ":$it,") }) {
+            problem(call(issue, issuer, payload), 400, "VALIDATION_FAILED")
+        }
+        problem(call(issue, issuer, body, null), 400, "VALIDATION_FAILED")
+        problem(call(debit, spender, debitBody, "invalid"), 400, "VALIDATION_FAILED")
+        problem(call("$balances?currencyId=POINT", reader), 400, "VALIDATION_FAILED")
+        problem(call(balances.replace(owner.toString(), "bad"), reader), 400, "VALIDATION_FAILED")
+        assertEquals(before, counts())
+    }
+
+    @Test
+    fun `committed responses follow OpenAPI and replay the original snapshot`() {
+        db
+            .sql(
+                """
+                INSERT INTO currency_definition (id, display_name, precision, active, created_at, updated_at)
+                VALUES ('tmp-http', 'HTTP', 0, true, now(), now()) ON CONFLICT DO NOTHING
+                """.trimIndent(),
+            ).update()
+        val key = newId().toString()
+        val issued = call(issue, issuer, body, key)
+        assertEquals(201, issued.statusCode(), issued.body())
+        assertEquals(emptyList<String>(), OpenApiContract.violations("WalletIssued", issued.body()))
+        assertEquals(key, mapper.readTree(issued.body()).path("issuanceId").asString())
+        val debited = call(debit, spender, debitBody, key)
+        assertEquals(201, debited.statusCode(), debited.body())
+        assertEquals(emptyList<String>(), OpenApiContract.violations("WalletDebited", debited.body()))
+        assertEquals(key, mapper.readTree(debited.body()).path("debitId").asString())
+        assertEquals(issued.body(), call(issue, issuer, body, key).body())
+        problem(call(issue, issuer, body.replace(":10,", ":1,"), key), 422, "IDEMPOTENCY_KEY_MISMATCH")
+        problem(call(debit, spender, debitBody), 409, "ASSET_INSUFFICIENT_BALANCE")
+        val listed = call(balances, reader)
+        assertEquals(200, listed.statusCode())
+        assertEquals(emptyList<String>(), OpenApiContract.violations("WalletBalanceList", listed.body()))
+        assertEquals(0L, mapper.readTree(listed.body()).at("/items/0/available").longValue())
+        assertTrue(mapper.readTree(call("$balances?currencyId=tmp-other", reader).body()).path("items").isEmpty)
+    }
+}
+
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = ["asset.wallet.internal-api.enabled=true"],
+)
+class WalletApiEmptyPermissionsTest : WalletHttpFixture() {
+    @Test
+    fun `enabling the flag alone grants no mutation permissions`() {
+        val before = counts()
+        problem(call(issue, issuer, body), 403, "ASSET_ISSUANCE_NOT_PERMITTED")
+        problem(call(debit, spender, debitBody), 403, "ASSET_DEBIT_NOT_PERMITTED")
+        val empty = call(balances, reader)
+        assertEquals(200, empty.statusCode())
+        assertEquals("""{"items":[]}""", empty.body())
+        assertEquals(before, counts())
+    }
+}
