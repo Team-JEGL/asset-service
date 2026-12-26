@@ -134,6 +134,11 @@ data class WalletMutationCommand(
         requireUuidV7(correlationId)
     }
 
+    fun callerId(): String {
+        val prefixed = "client:$clientId"
+        return if (prefixed.length <= MAX_CLIENT_ID_LENGTH) prefixed else "client-sha256:${sha256Hex(clientId)}"
+    }
+
     fun requestHash(): String =
         sha256Hex(
             listOf(
