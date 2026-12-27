@@ -102,3 +102,31 @@ JAVA_HOME=~/.local/jdk/25 ./gradlew --no-daemon -Dkotlin.daemon.enabled=false \
 ```
 
 > **Note**: `.github/workflows/ci.yml` is deferred from this PR and will be introduced in a separate workflow change.
+
+## A2 opening reservations (isolated)
+
+Implements the six POST commands from ai-team `0ccf8d5`, asset-opening-v0.1.0, with the
+phase-one limits in asset-core-v0.1.0 and D-V41-100/101. The HTTP routes remain denied by
+AssetSecurity. There is no production OpeningAccess resolver or client grant. Isolated
+MVC tests supply a test caller. Enabling access requires separate approval for clients,
+settlement vs compensation scopes and the service-to-SYSTEM principal mapping.
+
+Reserve and fence serialize on one opening row. The reservation owns an explicit inventory
+lock. Confirmation checks the reserved version, owner, definition, usability and locks again.
+Release preserves the user lock. No expiry or automatic release runs. Only actual reserve,
+confirm and release transitions append item ledger, transition history and
+`asset.reservation.changed.v1` outbox records in the same transaction as the result.
+Absence is observational. Replaying a historical result does not report current state.
+
+Compensation while RESERVED returns 409 without recording a terminal result or opening an
+approval case. Only the request fingerprint is bound under the reservation lock. The same
+key and body are evaluated again after confirmation (202), while changed input returns 422.
+A RELEASED reservation still produces a definitive, replayable rejection.
+
+A confirmed reservation has at most one pending compensation case. Repeated matching requests
+return 202 without a terminal result, approval decision, payout or event. The reason is
+fingerprinted, never copied into audit or event data. Approval rules, compensation form,
+audit retention and operational activation remain pending. No 200 compensation path is active.
+
+Run `./gradlew check` on JDK 25 with Docker. OpeningTest uses PostgreSQL, isolated MVC
+and a mock Kafka producer for acknowledgement loss. Broker and Community integration are separate.
