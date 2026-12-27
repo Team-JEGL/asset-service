@@ -4,6 +4,8 @@ import com.github.teamjegl.asset.domain.newId
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.mockito.Mockito.doThrow
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -267,6 +269,52 @@ class WalletApiTest : WalletHttpFixture() {
         val retry = call(path, token, payload, key)
         assertEquals(201, retry.statusCode(), retry.body())
         assertEquals(retry.body(), call(path, token, payload, key).body())
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        "57014,IMMEDIATE",
+        "57014,DEFERRED",
+        "23505,IMMEDIATE",
+        "23505,DEFERRED",
+        "40P01,IMMEDIATE",
+        "40P01,DEFERRED",
+    )
+    fun `real PostgreSQL cancellation constraint and deadlock errors stay internal`(
+        state: String,
+        timing: String,
+    ) {
+        seedCurrency()
+        val key = newId().toString()
+        val before = counts()
+        db
+            .sql(
+                """
+                CREATE FUNCTION fail_wallet_test() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'private' USING ERRCODE = '$state';
+                END;
+                $$
+                """.trimIndent(),
+            ).update()
+        val response =
+            try {
+                db
+                    .sql(
+                        """
+                        CREATE CONSTRAINT TRIGGER fail_test_wallet AFTER INSERT ON wallet_ledger_entry
+                        DEFERRABLE INITIALLY $timing FOR EACH ROW WHEN (NEW.idempotency_key = '$key'::uuid)
+                        EXECUTE FUNCTION fail_wallet_test()
+                        """.trimIndent(),
+                    ).update()
+                call(issue, issuer, body, key)
+            } finally {
+                db.sql("DROP TRIGGER IF EXISTS fail_test_wallet ON wallet_ledger_entry").update()
+                db.sql("DROP FUNCTION fail_wallet_test()").update()
+            }
+        problem(response, 500, "INTERNAL_ERROR")
+        assertTrue(response.headers().allValues("Retry-After").isEmpty())
+        assertEquals(before, counts())
     }
 
     @Test

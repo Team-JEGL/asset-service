@@ -40,7 +40,7 @@ class OpeningFailureTest {
 
     @Test
     fun `cancellation constraints configuration and unrelated SQL failures stay internal`() {
-        for (state in listOf("57014", "23505", "40001", null)) {
+        for (state in listOf("57014", "23505", "40P01", "40001", null)) {
             val sql = SQLException("private", state)
             checkResponse(CannotCreateTransactionException("private", sql), 500)
             checkResponse(DataAccessResourceFailureException("private", sql), 500)

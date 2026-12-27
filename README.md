@@ -46,7 +46,7 @@ Successful mutations commit the balance, ledger entry, audit record and idempote
 An insufficient debit records the rejection for replay without creating a balance row.
 
 ### Explicitly Deferred (Out of A1 Core PR)
-- **A2 opening reservation APIs**: reservation, confirmation, release, and compensation flows defined in `asset-opening-v0.1.0`.
+- **A2 opening reservation access**: the commands are implemented but their routes stay denied. See [A2 opening reservations](#a2-opening-reservations-isolated).
 - **auth-service scope registration**: registering `asset.inventory:read`, `asset.inventory:write`, `asset.item:grant`, `asset.wallet:issue`, `asset.wallet:debit`, and `asset.wallet:read` scopes and client allowlists in `auth-service`.
 - **Kafka topic/ACL & platform-common envelope (AD7)**: topic creation, broker ACLs, and CloudEvents envelope alignment (`asset.transaction.events`, `asset.item.granted.v1`).
 - **web-bff relay**: BFF route wiring and response proxying.
@@ -105,28 +105,46 @@ JAVA_HOME=~/.local/jdk/25 ./gradlew --no-daemon -Dkotlin.daemon.enabled=false \
 
 ## A2 opening reservations (isolated)
 
-Implements the six POST commands from ai-team `0ccf8d5`, asset-opening-v0.1.0, with the
-phase-one limits in asset-core-v0.1.0 and D-V41-100/101. The HTTP routes remain denied by
-AssetSecurity. There is no production OpeningAccess resolver or client grant. Isolated
-MVC tests supply a test caller. Enabling access requires separate approval for clients,
-settlement vs compensation scopes and the service-to-SYSTEM principal mapping.
+Implements the six POST commands of ai-team `asset-opening-v0.1.0` as of `5cc80c7` (ai-team PR #109),
+with the phase-one limits in `asset-core-v0.1.0` and decisions D-V41-100, D-V41-101 and D-V41-123.
 
-Reserve and fence serialize on one opening row. The reservation owns an explicit inventory
-lock. Confirmation checks the reserved version, owner, definition, usability and locks again.
-Release preserves the user lock. No expiry or automatic release runs. Only actual reserve,
-confirm and release transitions append item ledger, transition history and
-`asset.reservation.changed.v1` outbox records in the same transaction as the result.
-Absence is observational. Replaying a historical result does not report current state.
+`AssetSecurity` still denies these HTTP routes, and there is no production `OpeningAccess` resolver or
+client grant. Isolated MVC tests supply a test caller. Enabling access requires separate approval for
+clients, settlement and compensation scopes, and the service-to-SYSTEM principal mapping.
 
-Compensation while RESERVED returns 409 without recording a terminal result or opening an
-approval case. Only the request fingerprint is bound under the reservation lock. The same
-key and body are evaluated again after confirmation (202), while changed input returns 422.
-A RELEASED reservation still produces a definitive, replayable rejection.
+### Reservation, confirmation and release
 
-A confirmed reservation has at most one pending compensation case. Repeated matching requests
-return 202 without a terminal result, approval decision, payout or event. The reason is
-fingerprinted, never copied into audit or event data. Approval rules, compensation form,
-audit retention and operational activation remain pending. No 200 compensation path is active.
+- Reserve and fence serialize on one opening row. The reservation owns an explicit inventory lock.
+- Confirmation checks the reserved version, owner, definition, usability and locks again.
+- Release preserves the user lock. No expiry or automatic release runs (D-V41-100).
+- Only actual reserve, confirm and release transitions append item ledger, transition history and
+  `asset.reservation.changed.v1` outbox records, in the same transaction as the result.
+- An absent reservation is an observation, not a final result. Replaying a historical result does not
+  report current state.
 
-Run `./gradlew check` on JDK 25 with Docker. OpeningTest uses PostgreSQL, isolated MVC
-and a mock Kafka producer for acknowledgement loss. Broker and Community integration are separate.
+### Compensation (D-V41-101, D-V41-123)
+
+The first valid request binds its body fingerprint to the reservation. A different body then returns
+`422 IDEMPOTENCY_KEY_MISMATCH`, before and after confirmation. The same key and body return:
+
+| Reservation | Response | Stored as the final result |
+| --- | --- | --- |
+| `RESERVED` | `409 ASSET_COMPENSATION_PRECONDITION_FAILED` | No. Retry after confirmation to be evaluated again |
+| `CONFIRMED` | `202 APPROVAL_PENDING` | No. Retries find the same pending case, at most one per reservation |
+| `RELEASED` | `409 ASSET_COMPENSATION_PRECONDITION_FAILED` | Yes. The rejection is final and replayed |
+
+The two 409 responses share a code, so the code alone does not show whether a later retry can succeed.
+Compensation makes no payout and writes no ledger entry, approval decision or event. The reason is stored only as a
+fingerprint. The contract's `200 COMPENSATED` path is not active. Approval rules (Q-36), the form of
+compensation, audit retention and operational activation remain pending.
+
+### Retries and failures
+
+- A lost response leaves the outcome unknown. Retry with the same key and body: committed effects are not repeated.
+- `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` means the same command is still running. It is not stored.
+- `503 DEPENDENCY_UNAVAILABLE` with `Retry-After: 1` reports a lost database connection, or a release whose item no
+  longer matches its reservation. It is not stored. After a lost connection the transaction may already have committed. Query cancellation, constraint violations, deadlocks and other database
+  errors return `500 INTERNAL_ERROR`. Internal wallet mutations use the same classification.
+
+Run `./gradlew check` on JDK 25 with Docker. `OpeningTest` uses PostgreSQL, isolated MVC and a mock Kafka producer
+for acknowledgement loss. Broker and Community integration are separate.

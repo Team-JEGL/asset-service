@@ -11,9 +11,12 @@ import com.github.teamjegl.asset.application.OpeningReply
 import com.github.teamjegl.asset.application.OpeningService
 import com.github.teamjegl.asset.domain.AssetFailure
 import com.github.teamjegl.asset.domain.newId
+import jakarta.servlet.Filter
+import jakarta.servlet.http.HttpServletResponse
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -26,6 +29,7 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.dao.DataAccessResourceFailureException
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.core.KafkaTemplate
@@ -35,8 +39,11 @@ import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MvcResult
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import org.springframework.test.web.servlet.setup.StandaloneMockMvcBuilder
 import org.springframework.transaction.support.TransactionTemplate
 import tools.jackson.databind.ObjectMapper
+import java.io.IOException
+import java.sql.SQLException
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -455,6 +462,114 @@ class OpeningTest {
             assertEquals(422, call(id, "compensate", """{"reason":"lost"}""").response.status)
             assertEquals(1, count("opening_pending_approval WHERE reservation_id=?", id))
             assertEffects(id, listOf("RESERVED", "CONFIRMED"))
+        }
+    }
+
+    /** The server commits, but the caller never sees the result and retries with the same key and body. */
+    @Nested
+    inner class LostResponse {
+        private val lossy =
+            mock(OpeningService::class.java) { invocation ->
+                service.execute(invocation.getArgument(0))
+                throw DataAccessResourceFailureException("private", SQLException("private", "08006"))
+            }
+
+        private fun mvc(
+            target: OpeningService,
+            vararg filters: Filter,
+        ) = MockMvcBuilders
+            .standaloneSetup(OpeningController(target, listOf(OpeningAccess { _, _ -> caller }), mapper))
+            .setControllerAdvice(Problems(mapper))
+            .addFilters<StandaloneMockMvcBuilder>(*filters)
+            .build()
+
+        private fun request(
+            path: String,
+            key: UUID,
+            body: String,
+        ) = post("/api/v1/$path")
+            .header("Idempotency-Key", key.toString())
+            .contentType("application/json")
+            .content(body)
+
+        /** Every row that a duplicate execution could add or change, including event and entry IDs. */
+        private fun effects() =
+            listOf(
+                "inventory_item t WHERE t.id=?",
+                "item_ledger_entry t WHERE t.item_id=?",
+                "asset_opening t WHERE t.item_id=?",
+                "opening_transition t JOIN asset_opening o USING (reservation_id) WHERE o.item_id=?",
+                "opening_pending_approval t JOIN asset_opening o USING (reservation_id) WHERE o.item_id=?",
+                "outbox_event t JOIN asset_opening o ON t.partition_key=o.reservation_id::text WHERE o.item_id=?",
+                "idempotency_record t JOIN asset_opening o ON t.idempotency_key IN (o.opening_id,o.reservation_id) " +
+                    "WHERE o.item_id=?",
+            ).associateWith {
+                db.queryForList("SELECT to_jsonb(t)::text FROM $it ORDER BY 1", String::class.java, item)
+            }
+
+        private fun loseThenRetry(
+            loss: String,
+            path: String,
+            key: UUID,
+            status: Int,
+            body: String = "",
+        ): String {
+            val before = effects()
+            if (loss == "HTTP_RESPONSE") {
+                val dropped =
+                    Filter { request, response, chain ->
+                        chain.doFilter(request, response)
+                        assertEquals(status, (response as HttpServletResponse).status)
+                        throw IOException("response lost")
+                    }
+                assertThrows(IOException::class.java) { mvc(service, dropped).perform(request(path, key, body)) }
+            } else {
+                val lost = mvc(lossy).perform(request(path, key, body)).andReturn().response
+                assertEquals(503, lost.status, lost.contentAsString)
+                assertEquals(listOf("1"), lost.getHeaders("Retry-After"))
+            }
+            val committed = effects()
+            assertNotEquals(before, committed)
+            val replies =
+                List(2) {
+                    val retry = mvc(service).perform(request(path, key, body)).andReturn().response
+                    assertEquals(status, retry.status, retry.contentAsString)
+                    assertEquals(committed, effects())
+                    mapper.readTree(retry.contentAsString)
+                }
+            if (status < 400) assertEquals(replies.first(), replies.last())
+            return replies.first().path(if (status < 400) "result" else "code").asString()
+        }
+
+        private val reserveBody =
+            """{"openingId":"$opening","holderRef":{"type":"USER","id":"$holder"},
+            "entitlementItemRef":{"namespace":"asset","type":"item-instance","id":"$item"}}"""
+
+        private fun reserveWithLoss(loss: String): UUID {
+            assertEquals("RESERVED", loseThenRetry(loss, "opening-reservations", opening, 201, reserveBody))
+            return reservation(service.execute(reserve))
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = ["HTTP_RESPONSE", "COMMIT_ACKNOWLEDGEMENT"])
+        fun `retries after confirmation and compensation commits add no effects`(loss: String) {
+            val id = reserveWithLoss(loss)
+            val compensate = "opening-reservations/$id/compensate"
+            val reason = """{"reason":"same"}"""
+            assertEquals("ASSET_COMPENSATION_PRECONDITION_FAILED", loseThenRetry(loss, compensate, id, 409, reason))
+            assertEquals(0, count("opening_pending_approval WHERE reservation_id=?", id))
+            assertEquals("CONFIRMED", loseThenRetry(loss, "opening-reservations/$id/confirm", id, 200))
+            assertEquals("APPROVAL_PENDING", loseThenRetry(loss, compensate, id, 202, reason))
+            assertEquals(1, count("opening_pending_approval WHERE reservation_id=?", id))
+            assertEffects(id, listOf("RESERVED", "CONFIRMED"))
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = ["HTTP_RESPONSE", "COMMIT_ACKNOWLEDGEMENT"])
+        fun `retries after a release commit add no effects`(loss: String) {
+            val id = reserveWithLoss(loss)
+            assertEquals("RELEASED", loseThenRetry(loss, "opening-reservations/$id/release", id, 200))
+            assertEffects(id, listOf("RESERVED", "RELEASED"))
         }
     }
 
