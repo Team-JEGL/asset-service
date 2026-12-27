@@ -13,16 +13,12 @@ import com.github.teamjegl.asset.domain.newId
 import com.github.teamjegl.asset.domain.parseUuidV7
 import com.github.teamjegl.asset.domain.valid
 import jakarta.servlet.http.HttpServletRequest
-import org.springframework.core.NestedRuntimeException
 import org.springframework.http.CacheControl
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
-import org.springframework.jdbc.CannotGetJdbcConnectionException
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.oauth2.jwt.Jwt
-import org.springframework.transaction.CannotCreateTransactionException
-import org.springframework.transaction.TransactionSystemException
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
@@ -32,12 +28,7 @@ import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import java.io.IOException
-import java.sql.SQLException
-import java.sql.SQLNonTransientConnectionException
-import java.sql.SQLTransientConnectionException
 import java.util.UUID
-
-private val postgresShutdownStates = setOf("57P01", "57P02", "57P03")
 
 @RestController
 class WalletController(
@@ -59,7 +50,7 @@ class WalletController(
     ): ResponseEntity<Map<String, Any>> {
         val command = parseCommand(jwt, request)
         if (command.permission() !in wallet.issuancePermissions) throw AssetFailure("ASSET_ISSUANCE_NOT_PERMITTED")
-        return response(mutate { ledger.issue(command) }, "ISSUED", "issuanceId")
+        return response(unavailableOnDisconnect { ledger.issue(command) }, "ISSUED", "issuanceId")
     }
 
     @PostMapping("/api/v1/internal/wallets/debits", consumes = [MediaType.APPLICATION_JSON_VALUE])
@@ -69,27 +60,8 @@ class WalletController(
     ): ResponseEntity<Map<String, Any>> {
         val command = parseCommand(jwt, request)
         if (command.permission() !in wallet.debitPermissions) throw AssetFailure("ASSET_DEBIT_NOT_PERMITTED")
-        return response(mutate { ledger.debit(command) }, "DEBITED", "debitId")
+        return response(unavailableOnDisconnect { ledger.debit(command) }, "DEBITED", "debitId")
     }
-
-    private fun mutate(operation: () -> WalletMutationOutcome): WalletMutationOutcome =
-        try {
-            operation()
-        } catch (failure: NestedRuntimeException) {
-            val unavailable =
-                generateSequence<Throwable>(failure) { it.cause }.any {
-                    val cause = it.cause
-                    it is CannotGetJdbcConnectionException ||
-                        (it is CannotCreateTransactionException && it.cause is SQLException) ||
-                        (it is TransactionSystemException && cause is SQLException && cause.sqlState == null) ||
-                        it is SQLTransientConnectionException ||
-                        it is SQLNonTransientConnectionException ||
-                        (it is SQLException && it.sqlState in postgresShutdownStates) ||
-                        (it is SQLException && it.sqlState?.startsWith("08") == true)
-                }
-            if (!unavailable) throw failure
-            throw AssetFailure("DEPENDENCY_UNAVAILABLE")
-        }
 
     @GetMapping("/api/v1/internal/users/{userId}/wallet/balances")
     fun balances(

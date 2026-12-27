@@ -8,12 +8,8 @@ import com.github.teamjegl.asset.domain.AssetFailure
 import com.github.teamjegl.asset.domain.parseUuidV7
 import com.github.teamjegl.asset.domain.valid
 import jakarta.servlet.http.HttpServletRequest
-import org.springframework.core.NestedRuntimeException
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
-import org.springframework.jdbc.CannotGetJdbcConnectionException
-import org.springframework.transaction.CannotCreateTransactionException
-import org.springframework.transaction.TransactionSystemException
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RestController
@@ -22,9 +18,6 @@ import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import java.io.IOException
-import java.sql.SQLException
-import java.sql.SQLNonTransientConnectionException
-import java.sql.SQLTransientConnectionException
 
 // No production resolver until client, scope and SYSTEM principal mappings are approved.
 // AssetSecurity also denies these paths. A resolver must authenticate and authorize each action.
@@ -122,18 +115,10 @@ class OpeningController(
     ) = parseUuidV7(id).also { valid(request.getHeaders("Idempotency-Key").toList().singleOrNull() == id) }
 
     private fun execute(command: OpeningCommand): ResponseEntity<String> {
-        val result = invoke(command)
+        val result = unavailableOnDisconnect { service.execute(command) }
         result.error?.let { throw AssetFailure(it) }
         return ResponseEntity.status(result.status).contentType(MediaType.APPLICATION_JSON).body(result.body)
     }
-
-    private fun invoke(command: OpeningCommand) =
-        try {
-            service.execute(command)
-        } catch (failure: NestedRuntimeException) {
-            if (!failure.isConnectionFailure()) throw failure
-            throw AssetFailure("DEPENDENCY_UNAVAILABLE")
-        }
 
     private fun body(request: HttpServletRequest): JsonNode =
         try {
@@ -149,36 +134,4 @@ class OpeningController(
         valid(value.isString)
         return value.asString()
     }
-}
-
-private val shutdownStates = setOf("57P01", "57P02", "57P03")
-
-private fun NestedRuntimeException.isConnectionFailure(): Boolean {
-    // Spring retains the application failure separately if the rollback also failed.
-    val original = (this as? TransactionSystemException)?.applicationException ?: this
-    return generateSequence<Throwable>(original) { it.cause }.any { failure ->
-        when (failure) {
-            is SQLTransientConnectionException, is SQLNonTransientConnectionException -> true
-            is SQLException -> failure.sqlState?.startsWith("08") == true || failure.sqlState in shutdownStates
-            is TransactionSystemException -> failure.closedConnectionOnRollback()
-            is CannotCreateTransactionException, is CannotGetJdbcConnectionException -> failure.closedPool()
-            else -> false
-        }
-    }
-}
-
-// A failed commit can be masked by Hikari's rollback on a closed proxy, with no SQLState.
-// Do not treat an arbitrary state-less transaction or SQL failure as a disconnection.
-private fun TransactionSystemException.closedConnectionOnRollback(): Boolean {
-    val sql = cause as? SQLException ?: return false
-    return sql.sqlState == null && sql.message == "Connection is closed"
-}
-
-private fun Throwable.closedPool(): Boolean {
-    val sql = cause as? SQLException ?: return false
-    val message = sql.message.orEmpty()
-    return sql.sqlState == null && (
-        message == "pool closed" ||
-            (message.startsWith("HikariDataSource ") && message.endsWith(" has been closed."))
-    )
 }
