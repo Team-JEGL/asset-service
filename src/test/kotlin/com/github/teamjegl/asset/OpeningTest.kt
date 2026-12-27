@@ -17,7 +17,10 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
@@ -29,6 +32,7 @@ import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.kafka.support.SendResult
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.web.servlet.MvcResult
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
 import org.springframework.transaction.support.TransactionTemplate
@@ -358,6 +362,99 @@ class OpeningTest {
             assertEquals(id.toString(), event.path("partitionkey").asString())
             val previous = event.path("data").path("previousStatus")
             if (index == 0) assertTrue(previous.isNull) else assertEquals(states[index - 1], previous.asString())
+        }
+    }
+
+    @Nested
+    inner class DatabaseFailure {
+        private val mvc by lazy {
+            val controller = OpeningController(service, listOf(OpeningAccess { _, _ -> caller }), mapper)
+            MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(Problems(mapper)).build()
+        }
+
+        private fun call(
+            id: UUID,
+            action: String,
+            body: String = "",
+        ) = mvc
+            .perform(
+                post("/api/v1/opening-reservations/$id/$action")
+                    .header("Idempotency-Key", id.toString())
+                    .contentType("application/json")
+                    .content(body),
+            ).andReturn()
+
+        private fun interrupted(
+            id: UUID,
+            timing: String,
+            request: () -> MvcResult,
+        ) {
+            val name = "disconnect_" + id.toString().replace("-", "")
+            db.execute(
+                """
+                CREATE FUNCTION $name() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_terminate_backend(pg_backend_pid());
+                    RETURN NEW;
+                END;
+                $$
+                """.trimIndent(),
+            )
+            val result =
+                try {
+                    db.execute(
+                        """
+                        CREATE CONSTRAINT TRIGGER $name AFTER UPDATE ON asset_opening
+                        DEFERRABLE INITIALLY $timing FOR EACH ROW WHEN (NEW.reservation_id = '$id'::uuid)
+                        EXECUTE FUNCTION $name()
+                        """.trimIndent(),
+                    )
+                    request()
+                } finally {
+                    db.execute("DROP TRIGGER IF EXISTS $name ON asset_opening")
+                    db.execute("DROP FUNCTION $name()")
+                }
+            val response = result.response
+            assertEquals(503, response.status, result.resolvedException?.stackTraceToString())
+            assertEquals(listOf("1"), response.getHeaders("Retry-After"))
+            assertTrue(response.contentType.orEmpty().startsWith("application/problem+json"))
+            val problem = mapper.readTree(response.contentAsString)
+            assertEquals("DEPENDENCY_UNAVAILABLE", problem.path("code").asString())
+            assertEquals("urn:team-jegl:problem:dependency-unavailable", problem.path("type").asString())
+            assertEquals(503, problem.path("status").asInt())
+            assertEquals(0, count("idempotency_record WHERE idempotency_key=?", id))
+            assertEquals(1, count("asset_opening WHERE reservation_id=? AND status='RESERVED'", id))
+            assertEquals(1, count("inventory_item WHERE opening_lock=? AND status='RESERVED'", id))
+            assertEffects(id, listOf("RESERVED"))
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = ["IMMEDIATE", "DEFERRED"])
+        fun `session loss during confirmation permits exactly one consumption`(timing: String) {
+            val id = reservation(service.execute(reserve))
+            interrupted(id, timing) { call(id, "confirm") }
+            val retry = call(id, "confirm").response
+            assertEquals(200, retry.status)
+            assertEquals(retry.contentAsString, call(id, "confirm").response.contentAsString)
+            assertEquals(1, count("idempotency_record WHERE idempotency_key=?", id))
+            assertEquals(1, count("inventory_item WHERE id=? AND status='CONSUMED' AND version=3", item))
+            assertEffects(id, listOf("RESERVED", "CONFIRMED"))
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = ["IMMEDIATE", "DEFERRED"])
+        fun `failed early compensation does not bind a fingerprint`(timing: String) {
+            val id = reservation(service.execute(reserve))
+            interrupted(id, timing) { call(id, "compensate", """{"reason":"lost"}""") }
+            assertEquals(0, count("asset_opening WHERE reservation_id=? AND early_compensation_hash IS NOT NULL", id))
+            assertEquals(0, count("opening_pending_approval WHERE reservation_id=?", id))
+            val body = """{"reason":"retry"}"""
+            assertEquals(409, call(id, "compensate", body).response.status)
+            assertEquals(200, call(id, "confirm").response.status)
+            repeat(2) { assertEquals(202, call(id, "compensate", body).response.status) }
+            assertEquals(422, call(id, "compensate", """{"reason":"lost"}""").response.status)
+            assertEquals(1, count("opening_pending_approval WHERE reservation_id=?", id))
+            assertEffects(id, listOf("RESERVED", "CONFIRMED"))
         }
     }
 
