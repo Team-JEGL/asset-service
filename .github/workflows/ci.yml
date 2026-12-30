@@ -1,0 +1,56 @@
+name: Asset CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asset-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, test and quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # common-contracts 1.7.0 (problem-details schema) is consumed from mavenLocal, published from the
+      # platform-common tag common-contracts/v1.7.0. The commit is pinned so a moved tag cannot change the contract.
+      - name: Check out platform-common
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Team-JEGL/platform-common
+          ref: d6753579f07eb8dcb69c2efd7de60a15f409396c # common-contracts/v1.7.0
+          path: platform-common
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Publish common-contracts 1.7.0 to mavenLocal
+        working-directory: platform-common
+        shell: bash
+        # Bounded retry for transient Maven Central / plugin portal failures (429, CDN 404). At most 3 attempts.
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --refresh-dependencies :common-contracts:publishToMavenLocal; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "publishToMavenLocal failed (attempt $attempt/3); retrying in $((attempt * 30))s"
+              sleep $((attempt * 30))
+            fi
+          done
+          exit 1
+      - name: Build, test and verify coverage
+        run: ./gradlew --no-daemon --continue clean build
