@@ -48,7 +48,10 @@ data class AssetProperties(
         val internalApi: FeatureFlag = FeatureFlag(),
         /** D-V41-118 (Q-36): real-currency transfer remains OFF; only 0-amount virtual ledger is permitted. */
         val realCurrencyTransfer: FeatureFlag = FeatureFlag(),
-    )
+    ) {
+        /** Balance-changing commands run only while both wallet flags are ON (asset-core-v0.2.0). */
+        fun mutationsEnabled(): Boolean = internalApi.enabled && realCurrencyTransfer.enabled
+    }
 
     data class FeatureFlag(
         val enabled: Boolean = false,

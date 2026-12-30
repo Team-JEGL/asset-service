@@ -42,6 +42,10 @@ Service tokens require the scope for each route. User tokens are rejected.
 
 Only `tmp-` currencies are exposed. Mutations require an exact client, currency and reason match in
 `asset.wallet.issuance-permissions` or `asset.wallet.debit-permissions`. Both lists default to empty.
+Issuance and debit run only while both `asset.wallet.internal-api` and `asset.wallet.real-currency-transfer`
+are ON. The balance query depends on `asset.wallet.internal-api` only. Following `asset-core-v0.2.0`, mutations are
+evaluated in this order: authentication and scope, both flags (`409 ASSET_FEATURE_DISABLED`), input validation,
+allowlist, stored idempotency result, then currency and balance rules.
 Successful mutations commit the balance, ledger entry, audit record and idempotency result together.
 An insufficient debit records the rejection for replay without creating a balance row.
 
@@ -75,8 +79,8 @@ Admin grant and wallet flags default to `false` (OFF), and allowlists default to
 | `asset.admin-item-grant.allowed-definition-ids` | `ASSET_GRANT_ALLOWED_DEFINITION_IDS` | `""` *(empty)* | Comma-separated UUID v7 allowlist of grantable item definitions |
 | `asset.currency.default-code` | `ASSET_DEFAULT_CURRENCY_CODE` | `POINT` | Base internal currency code (D-V41-116) |
 | `asset.currency.default-display-name` | `ASSET_DEFAULT_CURRENCY_DISPLAY_NAME` | `G` | Base currency display name (D-V41-116 / Q-26) |
-| `asset.wallet.internal-api.enabled` | `ASSET_WALLET_INTERNAL_API_ENABLED` | `false` | Internal wallet API; default OFF |
-| `asset.wallet.real-currency-transfer.enabled` | `ASSET_WALLET_REAL_CURRENCY_TRANSFER_ENABLED` | `false` | Feature flag for real-currency transfer (D-V41-118); default OFF (0-amount virtual ledger only) |
+| `asset.wallet.internal-api.enabled` | `ASSET_WALLET_INTERNAL_API_ENABLED` | `false` | Internal wallet API (issuance, debit, balance query); default OFF |
+| `asset.wallet.real-currency-transfer.enabled` | `ASSET_WALLET_REAL_CURRENCY_TRANSFER_ENABLED` | `false` | Also required for issuance and debit (D-V41-118); default OFF (0-amount virtual ledger only) |
 | `spring.datasource.hikari.maximum-pool-size` | `ASSET_DB_MAX_POOL_SIZE` | `5` | HikariCP max connection pool size |
 
 ## Pending Policy Decisions (`x-pending-decision`)
