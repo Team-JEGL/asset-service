@@ -51,7 +51,6 @@ An insufficient debit records the rejection for replay without creating a balanc
 - **Kafka topic/ACL & platform-common envelope (AD7)**: topic creation, broker ACLs, and CloudEvents envelope alignment (`asset.transaction.events`, `asset.item.granted.v1`).
 - **web-bff relay**: BFF route wiring and response proxying.
 - **Data migration**: legacy `POINT` migration (`E6-02`) and disposal of temporary `tmp-*` test currency records.
-- **CI workflow**: `.github/workflows/ci.yml` is intentionally deferred from this PR.
 
 ## Contracts
 
@@ -101,7 +100,7 @@ JAVA_HOME=~/.local/jdk/25 ./gradlew --no-daemon -Dkotlin.daemon.enabled=false \
   ktlintCheck detekt test --tests com.github.teamjegl.asset.ContractSchemaTest
 ```
 
-> **Note**: `.github/workflows/ci.yml` is deferred from this PR and will be introduced in a separate workflow change.
+> **CI**: `.github/workflows/ci.yml` runs `./gradlew --no-daemon --continue clean build` (including `ktlintCheck`, `detekt`, Testcontainers PostgreSQL integration tests, and `koverVerify`) on pull requests and pushes to `main` after publishing `common-contracts` 1.7.0 to Maven Local.
 
 ## A2 opening reservations (isolated)
 
