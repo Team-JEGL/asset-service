@@ -38,7 +38,12 @@ import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-@SpringBootTest
+@SpringBootTest(
+    properties = [
+        "asset.wallet.internal-api.enabled=true",
+        "asset.wallet.real-currency-transfer.enabled=true",
+    ],
+)
 class WalletLedgerConcurrencyTest {
     @Autowired
     private lateinit var service: WalletLedgerService

@@ -84,6 +84,7 @@ class WalletFailureTest {
         val wallet =
             AssetProperties.WalletProperties(
                 internalApi = AssetProperties.FeatureFlag(true),
+                realCurrencyTransfer = AssetProperties.FeatureFlag(true),
                 issuancePermissions = setOf(permission),
                 debitPermissions = setOf(permission),
             )

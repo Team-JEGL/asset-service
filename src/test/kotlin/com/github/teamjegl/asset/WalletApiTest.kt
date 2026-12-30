@@ -112,6 +112,7 @@ class WalletApiDefaultsTest : WalletHttpFixture() {
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = [
         "asset.wallet.internal-api.enabled=true",
+        "asset.wallet.real-currency-transfer.enabled=true",
         "asset.wallet.issuance-permissions[0].client-id=test-service",
         "asset.wallet.issuance-permissions[0].currency-id=tmp-http",
         "asset.wallet.issuance-permissions[0].reason-code=TEST_ISSUE",
@@ -342,11 +343,14 @@ class WalletApiTest : WalletHttpFixture() {
 
 @SpringBootTest(
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-    properties = ["asset.wallet.internal-api.enabled=true"],
+    properties = [
+        "asset.wallet.internal-api.enabled=true",
+        "asset.wallet.real-currency-transfer.enabled=true",
+    ],
 )
 class WalletApiEmptyPermissionsTest : WalletHttpFixture() {
     @Test
-    fun `enabling the flag alone grants no mutation permissions`() {
+    fun `enabling both flags alone grants no mutation permissions`() {
         val before = counts()
         problem(call(issue, issuer, body), 403, "ASSET_ISSUANCE_NOT_PERMITTED")
         problem(call(debit, spender, debitBody), 403, "ASSET_DEBIT_NOT_PERMITTED")

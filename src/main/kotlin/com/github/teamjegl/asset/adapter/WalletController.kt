@@ -68,7 +68,8 @@ class WalletController(
         @PathVariable userId: String,
         request: HttpServletRequest,
     ): ResponseEntity<*> {
-        requireEnabled()
+        // The balance query depends on asset.wallet.internal-api only (asset-core-v0.2.0).
+        requireEnabled(wallet.internalApi.enabled)
         val filters = request.getParameterValues("currencyId")
         valid(filters == null || filters.size == 1)
         val currency = filters?.single()
@@ -79,8 +80,8 @@ class WalletController(
 
     private fun publicCurrency(id: String) = id.startsWith("tmp-") && isValidCurrencyId(id)
 
-    private fun requireEnabled() {
-        if (!wallet.internalApi.enabled) throw AssetFailure("ASSET_FEATURE_DISABLED")
+    private fun requireEnabled(enabled: Boolean) {
+        if (!enabled) throw AssetFailure("ASSET_FEATURE_DISABLED")
     }
 
     private fun WalletMutationCommand.permission() = WalletPermission(clientId, currencyId, reasonCode)
@@ -114,7 +115,8 @@ class WalletController(
         jwt: Jwt,
         request: HttpServletRequest,
     ): WalletMutationCommand {
-        requireEnabled()
+        // Decision order: auth/scope (filter) -> both flags -> validation -> allowlist -> idempotency -> ledger.
+        requireEnabled(wallet.mutationsEnabled())
         val key = parseUuidV7(request.getHeaders("Idempotency-Key").toList().singleOrNull())
         val root = readBody(request)
         valid(root.propertyNames().toSet() == setOf("ownerRef", "amount", "currencyId", "reasonCode", "causeRef"))

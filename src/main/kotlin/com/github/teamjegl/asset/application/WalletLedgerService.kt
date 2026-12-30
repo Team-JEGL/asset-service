@@ -1,5 +1,6 @@
 package com.github.teamjegl.asset.application
 
+import com.github.teamjegl.asset.AssetProperties
 import com.github.teamjegl.asset.domain.BalanceReconciliation
 import com.github.teamjegl.asset.domain.MAX_SAFE_INTEGER
 import com.github.teamjegl.asset.domain.NewWalletLedgerEntry
@@ -47,10 +48,11 @@ class WalletLedgerService(
     private val idempotency: IdempotencyStore,
     private val clock: Clock,
     private val jsonMapper: JsonMapper,
+    private val properties: AssetProperties,
 ) {
     @Transactional
     fun issue(command: WalletMutationCommand): WalletMutationOutcome =
-        executeMutation(command, WalletLedgerEntryType.ISSUE) { before, now ->
+        executeIfEnabled(command, WalletLedgerEntryType.ISSUE) { before, now ->
             if (before.available > MAX_SAFE_INTEGER - command.amount) {
                 BalanceTransition.Rejected(WalletErrorCodes.BALANCE_LIMIT_EXCEEDED)
             } else {
@@ -61,7 +63,7 @@ class WalletLedgerService(
 
     @Transactional
     fun debit(command: WalletMutationCommand): WalletMutationOutcome =
-        executeMutation(command, WalletLedgerEntryType.DEBIT) { before, now ->
+        executeIfEnabled(command, WalletLedgerEntryType.DEBIT) { before, now ->
             val updated =
                 if (before.available >= command.amount) {
                     store.debitBalanceIfSufficient(command.ownerId, command.currencyId, command.amount, now)
@@ -114,6 +116,17 @@ class WalletLedgerService(
         valid(isValidCurrencyId(currencyId))
         return store.reconcileBalance(ownerId, currencyId)
     }
+
+    private fun executeIfEnabled(
+        command: WalletMutationCommand,
+        entryType: WalletLedgerEntryType,
+        applyTransition: (WalletBalance, Instant) -> BalanceTransition,
+    ): WalletMutationOutcome =
+        if (properties.wallet.mutationsEnabled()) {
+            executeMutation(command, entryType, applyTransition)
+        } else {
+            WalletMutationOutcome.FeatureDisabled
+        }
 
     private fun executeMutation(
         command: WalletMutationCommand,
